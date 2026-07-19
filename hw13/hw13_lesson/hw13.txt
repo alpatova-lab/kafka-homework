@@ -1,0 +1,130 @@
+Отчет по лабораторной работе: Разработка приложения Kafka Streams
+1. Задание
+    1. Запустить инфраструктуру Kafka (включая Apache Kafka и Zookeeper).
+    2. Создать топик events.
+    3. Разработать приложение, которое подсчитывает количество событий с одинаковыми key в рамках сессионного окна длительностью 5 минут (период неактивности).
+    4. Проверить корректность работы сессионных окон (включая увеличение окон, создание новых и слияние сессий при получении данных) с помощью утилиты kafka-console-producer.
+
+2. Исходный код приложения
+Для реализации задания был разработан класс ExSessionCounter.java. Чтобы не сидеть и не ждать каждый раз по 5 мин (+/-), использовался кастомный экстрактор меток времени (TimestampExtractor), позволяющий вручную управлять временем сообщений прямо из консоли для  эмуляции временных интервалов (т. е. Бралось не системное время, а оно подменялось с помощью  TimestampExtractor).
+package ru.otus.example;
+
+import org.apache.kafka.common.serialization.Serdes;
+import org.apache.kafka.streams.KafkaStreams;
+import org.apache.kafka.streams.KeyValue;
+import org.apache.kafka.streams.StreamsBuilder;
+import org.apache.kafka.streams.kstream.*;
+import ru.otus.utils.Utils;
+
+import java.time.Duration;
+
+public class ExSessionCounter {
+    public static void main(String[] args) throws Exception {
+        var builder = new StreamsBuilder();
+        var stringSerde = Serdes.String();
+
+        // 1. Читаем из топика "events" с кастомным извлечением времени из начала ключа
+        KStream<String, String> rawStream = builder.stream("events", 
+                Consumed.with(stringSerde, stringSerde)
+                        .withTimestampExtractor((record, previousTimestamp) -> {
+                            String key = (String) record.key();
+                            if (key != null && key.contains("/")) {
+                                try {
+                                    // Извлекаем переданные миллисекунды (всё, что до знака '/')
+                                    return Long.parseLong(key.split("/")[0]);
+                                } catch (Exception e) {
+                                    // Игнорируем ошибку парсинга
+                                }
+                            }
+                            return record.timestamp(); // Дефолтное время, если формат не подошел
+                        })
+        );
+
+        // 2. Очищаем ключ от миллисекунд, чтобы группировка шла строго по ID пользователя (userA, userB и т.д.)
+        KStream<String, String> eventsStream = rawStream.map((key, value) -> {
+            if (key != null && key.contains("/")) {
+                String cleanKey = key.split("/")[1]; 
+                return KeyValue.pair(cleanKey, value);
+            }
+            return KeyValue.pair(key, value);
+        });
+
+        // 3. Агрегация: группировка по ключу и подсчет в рамках сессионного окна 5 минут (300 000 мс)
+        eventsStream
+                .groupByKey(Grouped.with(stringSerde, stringSerde))
+                .windowedBy(SessionWindows.ofInactivityGapWithNoGrace(Duration.ofMinutes(5)))
+                .count(Materialized.as("events-session-store"))
+                .toStream()
+                // Вывод результатов агрегации окон в системную консоль
+                .foreach((windowedKey, count) -> System.out.printf(
+                        "[events-session-aggr] Пользователь: %-6s | Сессия: [%d - %d] | Количество событий: %d%n",
+                        windowedKey.key(), windowedKey.window().start(), windowedKey.window().end(), count
+                ));
+
+        var topology = builder.build();
+        System.out.println(topology.describe());
+
+        // 4. Запуск инфраструктуры Kafka Streams с очисткой локального состояния локальной БД RocksDB
+        try (var kafkaStreams = new KafkaStreams(topology, Utils.createStreamsConfig("manual-session-task"))) {
+            kafkaStreams.cleanUp();
+            System.out.println("Kafka Streams запущен и ждет сообщения из консоли...");
+            kafkaStreams.start();
+
+            Thread.sleep(Long.MAX_VALUE); 
+        }
+    }
+}
+Краткое объяснение логики кода:
+    • withTimestampExtractor: Перехватывает системное время Kafka и подменяет его на миллисекунды, отправленные нами вручную перед символом /. Это избавляет от необходимости ждать 5 реальных минут для проверки таймаутов.
+    • SessionWindows.ofInactivityGapWithNoGrace(Duration.ofMinutes(5)): Задает сессионные окна. Если между соседними сообщениями одного пользователя проходит меньше 5 минут (300 000 мс), текущее окно автоматически расширяется. Если интервал неактивности больше 5 минут, старая сессия фиксируется, а для нового сообщения открывается отдельное окно.
+    • count(): Выполняет увеличение количества записей, попавших в одну конкретную сессию, и сохраняет состояние во внутреннее хранилище RocksDB.
+Т.е. считается кол-во сообщений, относящихся к одной сессии по каждому пользователю. Если следующее сообщение приходит более, чем через 5 минут, то старая сессия фиксируется, и создается новая, в рамках которой подсчет начинается заново.
+
+3. Входные тестовые данные (Ввод в Console Producer)
+Для проверки сложных сценариев работы окон в терминале был запущен консольный продюсер:
+docker exec -it kafka1-otuskafka kafka-console-producer --topic events --bootstrap-server localhost:9092 --property parse.key=true --property key.separator=: --property parse.timestamp=true --property timestamp.separator=/
+В консоль последовательно вводились следующие строки в формате ВРЕМЯ_В_МС/КЛЮЧ:ЗНАЧЕНИЕ:
+10000000/userA:login
+10000000/userD:open_app
+10000000/userE:click_banner
+10000000/userF:accidental_click
+10050000/userB:search
+10060000/userB:view_product
+10080000/userB:quick_buy
+10120000/userA:click
+10150000/userA:add_to_cart
+10180000/userD:browse_items
+10240000/userE:view_cart
+10360000/userD:read_reviews
+10400000/userC:read_news
+10480000/userA:checkout
+10480000/userE:buy_now
+10540000/userD:add_to_wishlist
+12000000/userZ:flush
+
+4. Результат выполнения (Вывод из консоли IntelliJ IDEA)
+Ниже лог обработки данных:
+> Task :ru.otus.example.ExSessionCounter.main()
+Kafka Streams запущен и ждет сообщения из консоли...
+[events-session-aggr] Пользователь: userA  | Сессия: [10000000 - 10000000] | Количество событий: 1
+[events-session-aggr] Пользователь: userD  | Сессия: [10000000 - 10000000] | Количество событий: 1
+[events-session-aggr] Пользователь: userE  | Сессия: [10000000 - 10000000] | Количество событий: 1
+[events-session-aggr] Пользователь: userF  | Сессия: [10000000 - 10000000] | Количество событий: 1
+[events-session-aggr] Пользователь: userB  | Сессия: [10050000 - 10060000] | Количество событий: 2
+[events-session-aggr] Пользователь: userB  | Сессия: [10050000 - 10080000] | Количество событий: 3
+[events-session-aggr] Пользователь: userA  | Сессия: [10000000 - 10120000] | Количество событий: 2
+[events-session-aggr] Пользователь: userA  | Сессия: [10000000 - 10150000] | Количество событий: 3
+[events-session-aggr] Пользователь: userE  | Сессия: [10000000 - 10240000] | Количество событий: 2
+[events-session-aggr] Пользователь: userD  | Сессия: [10000000 - 10360000] | Количество событий: 3
+[events-session-aggr] Пользователь: userC  | Сессия: [10400000 - 10400000] | Количество событий: 1
+[events-session-aggr] Пользователь: userA  | Сессия: [10480000 - 10480000] | Количество событий: 1
+[events-session-aggr] Пользователь: userE  | Сессия: [10000000 - 10480000] | Количество событий: 3
+[events-session-aggr] Пользователь: userD  | Сессия: [10000000 - 10540000] | Количество событий: 4
+[events-session-aggr] Пользователь: userZ  | Сессия: [12000000 - 12000000] | Количество событий: 1
+Анализ результатов:
+    1. Расширение сессии (userB, userD): Действия userB поступали с интервалами в 1-2 минуты (меньше 5 минут). Программа успешно аккумулировала их в единое окно [10050000 - 10080000] со счетчиком 3. Действия userD сформировали непрерывную длинную цепочку шагов, растянув одну сессию до 10540000 (Количество: 4).
+    2. Разрыв по таймауту (userA): Первые сообщения userA сформировали сессию [10000000 - 10150000]. Последнее сообщение пришло в 10480000 — разница с предыдущим составила 33 минуты (больше 5 минут неактивности). Движок зафиксировал старое окно и открыл абсолютно новое независимое окно [10480000 - 10480000].
+    3. Слияние окон при Out-of-Order данных (userE): Изначально сообщения 10000000 и 10480000 образовали два далеких друг от друга окна. Когда в систему дослали промежуточное сообщение 10240000, Kafka Streams определила, что оно сокращает разрывы между старыми окнами до значений меньше 5 минут. Движок выполнил операцию Merge, объединив всю цепочку в общую итоговую сессию [10000000 - 10480000] со счетчиком 3.
+    4. Обработка одиночных изолированных заходов (userC, userF):
+Пользователь userF совершил ровно одно действие на отметке 10000000, а пользователь userC зашел в систему на отметке 10400000. Так как до и после этих меток времени от данных пользователей больше не поступало никаких сигналов, Kafka Streams корректно обработала их как точечные сессии-одиночки, зафиксировав для них закрытые окна с длительностью в 0 миллисекунд ([10400000 - 10400000]) и счетчиком Количество событий: 1.
+
